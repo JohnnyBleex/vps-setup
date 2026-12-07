@@ -30,13 +30,38 @@ for port in 22 "$SSH_PORT" "${OLD_PORTS[@]}" ${SESSION_PORT:+"$SESSION_PORT"}; d
     ufw allow "$port/tcp"
 done
 
-echo '[3/6] Disabling IPv4 ping to the VPS'
+echo '[3/6] Dropping IPv4 ICMP rules for INPUT and FORWARD'
 RULES=/etc/ufw/before.rules
 cp -a "$RULES" "$BACKUP/before.rules"
-sed -i -E '/^-A ufw-before-input -p icmp --icmp-type echo-request -j ACCEPT[[:space:]]*$/s/ACCEPT/DROP/' "$RULES"
-if ! grep -Eq '^-A ufw-before-input -p icmp --icmp-type echo-request -j DROP[[:space:]]*$' "$RULES"; then
+# Replace only the named ICMP blocks, preserving the rest of the file.
+if ! python3 - "$RULES" <<'PYRULES'
+import re
+import sys
+from pathlib import Path
+
+path = Path(sys.argv[1])
+content = path.read_text()
+for chain, heading in (
+    ("input", "# ok icmp codes for INPUT"),
+    ("forward", "# ok icmp code for FORWARD"),
+):
+    types = ["destination-unreachable", "time-exceeded", "parameter-problem", "echo-request"]
+    if chain == "input":
+        types.append("source-quench")
+    block = heading + "\n" + "\n".join(
+        f"-A ufw-before-{chain} -p icmp --icmp-type {kind} -j DROP"
+        for kind in types
+    )
+    pattern = (r"(?m)^" + re.escape(heading) + r"[ \t]*\n"
+               + r"(?:[ \t]*-?A[ \t]+ufw-before-" + chain
+               + r"[ \t]+-p[ \t]+icmp[ \t]+--icmp-type[^\n]*\n)*")
+    content, count = re.subn(pattern, lambda _: block + "\n", content)
+    if count != 1:
+        raise SystemExit(f"Expected exactly one ICMP block for {chain}; found {count}")
+path.write_text(content)
+PYRULES
+then
     cp -a "$BACKUP/before.rules" "$RULES"
-    echo 'Nonstandard UFW configuration; ping rule not changed' >&2
     exit 1
 fi
 if ! iptables-restore --test < "$RULES"; then
