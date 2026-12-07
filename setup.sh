@@ -9,8 +9,39 @@ trap 'echo "ERROR at line $LINENO" >&2' ERR
 BACKUP=$(mktemp -d /root/vps-setup-backup.XXXXXXXX)
 echo "Backups: $BACKUP"
 echo '[1/6] Installing packages'
-apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install -y ufw curl openssh-server fail2ban python3-systemd
+# Fresh cloud instances may still be installing packages in the background.
+if command -v cloud-init >/dev/null 2>&1; then
+    echo 'Waiting for cloud-init (up to 600 seconds)...'
+    if ! timeout 600 cloud-init status --wait; then
+        echo 'cloud-init did not finish successfully; check cloud-init status --long and retry.' >&2
+        exit 1
+    fi
+fi
+
+# Retry only lock contention; other APT errors must stop setup immediately.
+apt_with_retry() {
+    local deadline=$((SECONDS + 300)) output rc
+    while :; do
+        if output=$(LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=0 "$@" 2>&1); then
+            printf '%s\n' "$output"
+            return 0
+        else
+            rc=$?
+        fi
+        printf '%s\n' "$output" >&2
+        if ! grep -Eq 'Could not get lock|Unable to (acquire|lock).*lock|Unable to lock directory' <<< "$output"; then
+            return "$rc"
+        fi
+        if (( SECONDS >= deadline )); then
+            echo 'APT lock still held after 300 seconds; retry setup later.' >&2
+            return "$rc"
+        fi
+        echo 'APT is busy; retrying in 5 seconds...'
+        sleep 5
+    done
+}
+apt_with_retry update
+apt_with_retry install -y ufw curl openssh-server fail2ban python3-systemd
 mkdir -p /run/sshd
 sshd -t
 mapfile -t OLD_PORTS < <(sshd -T | awk '$1 == "port" {print $2}')
