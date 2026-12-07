@@ -12,10 +12,14 @@ echo '[1/6] Installing packages'
 # Fresh cloud instances may still be installing packages in the background.
 if command -v cloud-init >/dev/null 2>&1; then
     echo 'Waiting for cloud-init (up to 600 seconds)...'
-    if ! timeout 600 cloud-init status --wait; then
-        echo 'cloud-init did not finish successfully; check cloud-init status --long and retry.' >&2
-        exit 1
-    fi
+    cloud_rc=0
+    timeout 600 cloud-init status --wait || cloud_rc=$?
+    case "$cloud_rc" in
+        0) ;;
+        2) echo 'WARNING: cloud-init completed with recoverable errors; continuing.' >&2 ;;
+        124) echo 'ERROR: cloud-init wait timed out after 600 seconds.' >&2; exit 1 ;;
+        *) echo "ERROR: cloud-init failed (exit $cloud_rc); check cloud-init status --long." >&2; exit 1 ;;
+    esac
 fi
 
 # Retry only lock contention; other APT errors must stop setup immediately.
